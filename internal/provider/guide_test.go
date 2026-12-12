@@ -108,6 +108,7 @@ func TestPlainText(t *testing.T) {
 		{`<a href="/artes">Arte &amp;  Cultura</a>`, "Arte & Cultura"},
 		{"\n\t<p>Lorde Rodolfus <b>reúne</b>\r\n\r\n\r\n  os   vilões.</p>\n", "Lorde Rodolfus reúne\nos vilões."},
 		{"<br>", ""},
+		{"<p>Um.</p><p>Dois<br/>três.</p>", "Um.\nDois\ntrês."},
 	}
 	for _, test := range tests {
 		if got := PlainText(test.markup); got != test.want {

@@ -41,6 +41,7 @@ func TestLive(t *testing.T) {
 		p.mu.Lock()
 		t.Logf("%d programmes looked up at %d paths", len(p.shows), len(p.asked))
 		p.mu.Unlock()
+		all := 0
 		for _, channel := range channels {
 			programmes := providertest.Covered(t, guide, channel, from, to)
 			listed, unnamed := 0, 0
@@ -54,12 +55,19 @@ func TestLive(t *testing.T) {
 					unnamed++
 				}
 			}
+			all += listed
 			t.Logf("%s: %d programmes, %d that France Télévisions lists, %d without the name of their programme", channel.Name, len(programmes), listed, unnamed)
 			// franceinfo, which has the fewest, listed 35 programmes in two
 			// days when this was written, and none went by its episode.
 			if listed < 20 || unnamed > listed/10 {
 				t.Errorf("%s: %d programmes listed of %d, %d of them unnamed: want its guide, by the names of its programmes", channel.Name, listed, len(programmes), unnamed)
 			}
+		}
+		// Nearly all were when this was written. A guide comes without them
+		// when the apps' API does not tell, which nothing else here shows.
+		t.Logf("%d entries with what they are about, for %d programmes listed", len(p.about), all)
+		if len(p.about) < all/2 {
+			t.Errorf("%d entries with what they are about, for %d programmes listed: want most of them described", len(p.about), all)
 		}
 	})
 

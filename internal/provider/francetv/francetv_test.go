@@ -1,6 +1,7 @@
 package francetv
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,16 +42,17 @@ high-48337899.ts
 `
 )
 
-// listing is an entry of the guide, as france.tv writes it. One that is no
-// episode of a programme has neither slug nor programme.
-func listing(id int, start, length, title, page, slug, programme string) map[string]any {
+// listing is an entry of the guide, as france.tv writes it. The guide names
+// the programme of most episodes, and one that is no episode of a programme
+// has neither name, slug nor programme.
+func listing(id int, start, length, title, page, name, slug, programme string) map[string]any {
 	tracking := map[string]any{"program": nil, "program_id": nil}
 	if slug != "" {
 		tracking = map[string]any{"program": slug, "program_id": programme}
 	}
 	return map[string]any{
 		"content": map[string]any{
-			"id": id, "title": title, "description": "About " + title + ".", "url": page,
+			"id": id, "title": title, "programTitle": name, "url": page,
 			"isoDate": "2026-10-" + start + "+02:00", "isoDuration": length,
 			"images": map[string]any{"base": map[string]string{"x1": "https://medias.example/small.webp"}},
 		},
@@ -58,18 +60,38 @@ func listing(id int, start, length, title, page, slug, programme string) map[str
 	}
 }
 
+// page is a day of France 2's guide as france.tv's page sends it: in two
+// strings for its scripts, cut in the middle of a word.
+func page(entries []map[string]any) string {
+	items, _ := json.Marshal(append([]map[string]any{}, entries...))
+	sent := `4a:["$","$L49",null,{"channel":"france-2","withPastCard":true}]` + "\n" +
+		`4b:["$","$L78",null,{"alignIndex":16,"channel":"france-2","items":` + string(items) + `}]` + "\n"
+	cut := strings.Index(sent, `"items"`) + 3
+	var page strings.Builder
+	page.WriteString("<!DOCTYPE html><html><body><script>(self.__next_f=self.__next_f||[]).push([0])</script>")
+	for _, piece := range []string{sent[:cut], sent[cut:]} {
+		quoted, _ := json.Marshal(piece)
+		fmt.Fprintf(&page, "<script>self.__next_f.push([1,%s])</script>", quoted)
+	}
+	page.WriteString("</body></html>")
+	return page.String()
+}
+
 // france is a fake of France Télévisions: the guide, the apps' API, the
 // player's API and the servers that hand the streams out.
 type france struct {
 	url string
 
-	mu     sync.Mutex
-	days   map[string][]map[string]any // the guide of France 2, by day
-	shows  map[string]string           // what the apps' API has, by path
-	asked  []string                    // the days of the guide and the paths asked for
-	status int                         // if set, how the guide and the apps' API answer
-	reason string                      // and the reason that comes with it
-	delay  time.Duration               // how long the apps' API takes over an answer
+	mu       sync.Mutex
+	days     map[string][]map[string]any // the guide of France 2, by day
+	told     map[string]string           // the entries of the apps' guide of France 2, by day, as it writes them: it has no other day
+	episodes map[string]string           // what the apps' API has of an entry of the guide, by id
+	shows    map[string]string           // what the apps' API has of a programme, by path
+	asked    []string                    // the days of both guides, the entries and the paths asked for
+	status   int                         // if set, how the guide and the apps' API answer
+	untold   int                         // if set, how the apps' API answers when asked what an entry is about
+	reason   string                      // and the reason that comes with it
+	delay    time.Duration               // how long the apps' API takes over a programme
 
 	video    string          // what the player's API says of France 2's stream
 	refused  int             // if set, how the player's API answers instead
@@ -97,13 +119,40 @@ func serve(t *testing.T) (*france, *Provider) {
 		return true
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/epg/videos/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /chaines/{$}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		day := r.URL.Query().Get("date")
-		f.asked = append(f.asked, r.URL.Query().Get("channel")+" "+day)
+		f.asked = append(f.asked, day)
 		if !answer(w, f.status) {
-			json.NewEncoder(w).Encode(append([]map[string]any{}, f.days[day]...))
+			io.WriteString(w, page(f.days[day]))
+		}
+	})
+	mux.HandleFunc("GET /generic/taxonomy/{channel}/epg", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		day := r.URL.Query().Get("date")
+		f.asked = append(f.asked, r.PathValue("channel")+" on "+day)
+		told, ok := f.told[day]
+		switch {
+		case answer(w, cmp.Or(f.status, f.untold)):
+		case !ok:
+			http.Error(w, `{"error":"Taxonomy not found!"}`, http.StatusNotFound)
+		default:
+			io.WriteString(w, `{"items":[`+told+`]}`)
+		}
+	})
+	mux.HandleFunc("GET /generic/contents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.asked = append(f.asked, "entry "+r.PathValue("id"))
+		episode, ok := f.episodes[r.PathValue("id")]
+		switch {
+		case answer(w, cmp.Or(f.status, f.untold)):
+		case !ok:
+			http.Error(w, `{"error":"Content not found!"}`, http.StatusNotFound)
+		default:
+			io.WriteString(w, episode)
 		}
 	})
 	mux.HandleFunc("GET /generic/taxonomy/{path}", func(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +231,7 @@ func serve(t *testing.T) (*france, *Provider) {
 		t.Fatal(err)
 	}
 	p.client, p.rest = server.Client(), 0
-	p.guide, p.apps, p.player = f.url+"/api/epg/videos/", f.url+"/generic", f.url+"/videos"
+	p.guide, p.apps, p.player = f.url+"/chaines/", f.url+"/generic", f.url+"/videos"
 	return f, p
 }
 
@@ -211,25 +260,40 @@ func TestProgrammes(t *testing.T) {
 	const poster = "https://medias.example/soeurs-800.jpg"
 	f, p := serve(t)
 	f.days = map[string][]map[string]any{
+		// Over before the guide starts: nothing is asked of it.
+		"2026-10-05": {listing(9, "05T21:10:00", "PT1H0M0S", "Un film d'hier", "", "", "", "")},
 		"2026-10-06": {
-			listing(1, "06T21:10:08", "PT1H30M56S", "Le drame de Crépol", "/france-2/apres-la-colere/1-le-drame-de-crepol.html", "apres_la_colere", "100185"),
+			listing(1, "06T21:10:08", "PT1H30M56S", "Le drame de Crépol", "/france-2/apres-la-colere/1-le-drame-de-crepol.html", "Après la colère", "apres_la_colere", "100185"),
 			// Without a page, and under two names.
-			listing(2, "06T22:45:00", "PT1H5M0S", "Audience à Poitiers", "", "justice_en_france|justice_en_fr", "40144"),
+			listing(2, "06T22:45:00", "PT1H5M0S", "Audience à Poitiers", "", "Justice en France", "justice_en_france|justice_en_fr", "40144"),
 		},
 		"2026-10-07": {
 			// Nothing is listed for the night. The apps' API does not have
-			// this one where its name would put it.
-			listing(3, "07T06:00:00", "PT0H35M0S", "Émission du mercredi 7 octobre 2026", "", "dans_le_retro", "97749"),
-			listing(4, "07T06:35:00", "PT0H16M0S", "Emission du 7 octobre 2026", "/enfants/six-huit-ans/okoo-koo/saison-7/4-emission.html", "okoo_koo", "38221"),
+			// this one where its name would put it, and the guide does not
+			// name it.
+			listing(3, "07T06:00:00", "PT0H35M0S", "Émission du mercredi 7 octobre 2026", "", "", "dans_le_retro", "97749"),
+			listing(4, "07T06:35:00", "PT0H16M0S", "Emission du 7 octobre 2026", "/enfants/six-huit-ans/okoo-koo/saison-7/4-emission.html", "Okoo-koo", "okoo_koo", "38221"),
 			// The episode has no name of its own.
-			listing(5, "07T06:50:00", "PT0H5M0S", "Journal Météo climat", "", "journal_meteo_climat", "2371"),
-			listing(6, "07T21:10:00", "PT0H50M0S", "S1 E3 - L'autre vie d'Elodie", "/france-2/soeurs/soeurs-saison-1/6-l-autre-vie-d-elodie.html", "surs", "100038"),
+			listing(5, "07T06:50:00", "PT0H5M0S", "Journal Météo climat", "", "Journal Météo Climat", "journal_meteo_climat", "2371"),
+			// The apps' API does not have this one either, but the guide
+			// names it.
+			listing(10, "07T07:30:00", "PT0H30M0S", "S2 E12 - Le journal de Fizz", "", "Mr Magoo", "mr_magoo", "11273"),
+			listing(6, "07T21:10:00", "PT0H50M0S", "S1 E3 - L'autre vie d'Elodie", "/france-2/soeurs/soeurs-saison-1/6-l-autre-vie-d-elodie.html", "Sœurs", "surs", "100038"),
 			// Listed twice, as it starts before the slot of the one before
 			// is over.
-			listing(7, "07T21:58:00", "PT0H46M34S", "S1 E4 - Le piège", "", "surs", "100038"),
-			listing(7, "07T22:00:00", "PT0H46M34S", "S1 E4 - Le piège", "", "surs", "100038"),
-			listing(8, "07T22:50:00", "PT1H32M0S", "Un père idéal", "/films/8-un-pere-ideal.html", "", ""),
+			listing(7, "07T21:58:00", "PT0H46M34S", "S1 E4 - Le piège", "", "Sœurs", "surs", "100038"),
+			listing(7, "07T22:00:00", "PT0H46M34S", "S1 E4 - Le piège", "", "Sœurs", "surs", "100038"),
+			listing(8, "07T22:50:00", "PT1H32M0S", "Un père idéal", "/films/8-un-pere-ideal.html", "", "", ""),
 		},
+	}
+	// The apps' guide tells what two of them are about, one in HTML, among
+	// what France 2 does not show. Two more are there when asked for.
+	f.told = map[string]string{"2026-10-07": `{"id":5,"description":"About Journal Météo climat."},
+		{"id":6,"description":"<p>Deux s&oelig;urs se <strong>retrouvent</strong>.</p><p>Suite&nbsp;et fin.</p>"},
+		{"id":77,"description":"Shown elsewhere."}`}
+	f.episodes = map[string]string{
+		"7": `{"id":7,"description":"About Le piège."}`,
+		"8": `{"id":8,"description":"About Un père idéal."}`,
 	}
 	f.shows = map[string]string{
 		"france-2_apres-la-colere":      `{"id":100185,"label":"Après la colère"}`,
@@ -249,39 +313,49 @@ func TestProgrammes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The day before the three as well, for what runs over midnight. A
-	// programme is looked for under the address of its page, from the
-	// second part on, then under its name, until it is found.
+	// The day before the three as well, for what runs over midnight. What
+	// the apps' guide does not tell of is asked for by its id. A programme is
+	// looked for under the address of its page, from the second part on,
+	// then under its name, until it is found.
 	slices.Sort(f.asked)
 	want := []string{
+		"2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08",
 		"enfants_six-huit-ans", "enfants_six-huit-ans_okoo-koo",
-		"france-2 2026-10-05", "france-2 2026-10-06", "france-2 2026-10-07", "france-2 2026-10-08",
-		"france-2_apres-la-colere", "france-2_dans-le-retro", "france-2_journal-meteo-climat", "france-2_justice-en-france", "france-2_soeurs",
+		"entry 1", "entry 10", "entry 2", "entry 3", "entry 4", "entry 7", "entry 8",
+		"france-2 on 2026-10-06", "france-2 on 2026-10-07", "france-2 on 2026-10-08",
+		"france-2_apres-la-colere", "france-2_dans-le-retro", "france-2_journal-meteo-climat", "france-2_justice-en-france", "france-2_mr-magoo", "france-2_soeurs",
 	}
 	if !slices.Equal(f.asked, want) {
 		t.Errorf("asked for\n%q, want\n%q", f.asked, want)
 	}
 
+	about := map[string]string{ // by when each starts
+		"Wed 06:00": "Émission du mercredi 7 octobre 2026", // nothing is told of it
+		"Wed 06:50": "About Journal Météo climat.",         // no episode of the same name
+		"Wed 21:10": "S1 E3 - L'autre vie d'Elodie\nDeux sœurs se retrouvent.\nSuite et fin.",
+		"Wed 21:58": "S1 E4 - Le piège\nAbout Le piège.",
+		"Wed 22:50": "About Un père idéal.",
+	}
 	paris := time.FixedZone("CEST", 2*60*60)
 	var shown []string
 	for _, programme := range programmes {
 		if programme.Title == "France 2" && programme.Description == unlisted {
 			continue
 		}
-		shown = append(shown, fmt.Sprintf("%s to %s: %s", programme.Start.In(paris).Format("Mon 15:04"), programme.Stop.In(paris).Format("Mon 15:04"), programme.Title))
+		at := programme.Start.In(paris).Format("Mon 15:04")
+		shown = append(shown, fmt.Sprintf("%s to %s: %s", at, programme.Stop.In(paris).Format("Mon 15:04"), programme.Title))
+		if text, ok := about[at]; ok && programme.Description != text {
+			t.Errorf("%s at %s: described as %q, want %q", programme.Title, at, programme.Description, text)
+		}
 
 		switch programme.Title {
 		case "Sœurs":
-			if !strings.HasPrefix(programme.Description, "S1 E") || !strings.HasSuffix(programme.Description, ".") || programme.Image != poster {
-				t.Errorf("%s: described as %q with the picture %q, want its episode first and %q", programme.Title, programme.Description, programme.Image, poster)
-			}
-		case "Journal Météo Climat":
-			if programme.Description != "About Journal Météo climat." {
-				t.Errorf("%s: described as %q, want no episode of the same name", programme.Title, programme.Description)
+			if programme.Image != poster {
+				t.Errorf("%s: with the picture %q, want %q", programme.Title, programme.Image, poster)
 			}
 		case "Un père idéal":
-			if programme.Description != "About Un père idéal." || programme.Image != "https://medias.example/small.webp" {
-				t.Errorf("%s: described as %q with the picture %q, want its own", programme.Title, programme.Description, programme.Image)
+			if programme.Image != "https://medias.example/small.webp" {
+				t.Errorf("%s: with the picture %q, want its own", programme.Title, programme.Image)
 			}
 		}
 	}
@@ -291,17 +365,44 @@ func TestProgrammes(t *testing.T) {
 		"Wed 06:00 to Wed 06:35: Dans le retro",
 		"Wed 06:35 to Wed 06:50: Okoo-koo", // cut short by the next
 		"Wed 06:50 to Wed 06:55: Journal Météo Climat",
+		"Wed 07:30 to Wed 08:00: Mr Magoo",
 		"Wed 21:10 to Wed 21:58: Sœurs",
 		"Wed 21:58 to Wed 22:50: Sœurs",
 		"Wed 22:50 to Thu 00:22: Un père idéal",
 	}
-	if len(programmes) != 53 || !slices.Equal(shown, listed) {
+	if len(programmes) != 54 || !slices.Equal(shown, listed) {
 		t.Errorf("France 2's guide of %d programmes, %d of them its name:\n%s", len(programmes), len(programmes)-len(shown), strings.Join(shown, "\n"))
 	}
 
-	// A programme is looked up once, found or not.
-	if _, err := p.Programmes(t.Context(), channels[:1], from, from.Add(48*time.Hour)); err != nil || len(f.asked) != len(want)+4 {
-		t.Errorf("the guide again: %v, having asked %d times in all, want the four days and no programme again", err, len(f.asked))
+	// The guide again: a programme is looked up once, found or not, and an
+	// entry until something is told of it.
+	f.asked = nil
+	_, err = p.Programmes(t.Context(), channels[:1], from, from.Add(48*time.Hour))
+	if err != nil || slices.ContainsFunc(f.asked, func(asked string) bool {
+		return strings.Contains(asked, "_") || asked == "entry 7" || asked == "entry 8"
+	}) {
+		t.Errorf("the guide again: %v, having asked for %q, want no programme and no entry that was told of", err, f.asked)
+	}
+}
+
+// A guide comes without what its entries are about when the apps' API does
+// not tell, and asks for no entry once it has been refused.
+func TestProgrammesUntold(t *testing.T) {
+	f, p := serve(t)
+	f.days = map[string][]map[string]any{"2026-10-07": {listing(1, "07T06:00:00", "PT1H0M0S", "Le 6h info", "", "", "", "")}}
+	f.episodes = map[string]string{"1": `{"id":1,"description":"About Le 6h info."}`}
+	f.untold = http.StatusForbidden
+	channels, _ := p.Channels(t.Context())
+	from := time.Date(2026, 10, 6, 20, 0, 0, 0, time.UTC)
+
+	programmes, err := p.Programmes(t.Context(), channels[:1], from, from.Add(48*time.Hour))
+	if err != nil || !slices.ContainsFunc(programmes, func(programme provider.Programme) bool {
+		return programme.Title == "Le 6h info" && programme.Description == ""
+	}) {
+		t.Errorf("Programmes() = %v, without Le 6h info and nothing of what it is about", err)
+	}
+	if slices.Contains(f.asked, "entry 1") {
+		t.Errorf("asked for %q, want no entry asked for after the refusal", f.asked)
 	}
 }
 
@@ -309,7 +410,7 @@ func TestProgrammes(t *testing.T) {
 // waits for what another is looking up.
 func TestProgrammesAtOnce(t *testing.T) {
 	f, p := serve(t)
-	f.days = map[string][]map[string]any{"2026-10-07": {listing(6, "07T21:10:00", "PT0H50M0S", "S1 E3 - L'autre vie d'Elodie", "", "surs", "100038")}}
+	f.days = map[string][]map[string]any{"2026-10-07": {listing(6, "07T21:10:00", "PT0H50M0S", "S1 E3 - L'autre vie d'Elodie", "", "", "surs", "100038")}}
 	f.shows = map[string]string{"france-2_surs": `{"id":100038,"label":"Sœurs"}`}
 	f.delay = 50 * time.Millisecond
 	channels, _ := p.Channels(t.Context())
@@ -340,7 +441,7 @@ func TestProgrammesRefused(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			f, p := serve(t)
-			f.days = map[string][]map[string]any{"2026-10-07": {listing(1, "07T06:00:00", "PT1H0M0S", "Le 6h info", "", "", "")}}
+			f.days = map[string][]map[string]any{"2026-10-07": {listing(1, "07T06:00:00", "PT1H0M0S", "Le 6h info", "", "", "", "")}}
 			test.set(f)
 			channels, _ := p.Channels(t.Context())
 			from := time.Date(2026, 10, 6, 20, 0, 0, 0, time.UTC)

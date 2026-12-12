@@ -55,12 +55,17 @@ func UntilNext(channelID string, listed []Programme, from, to time.Time) []Progr
 	return programmes
 }
 
-var tag = regexp.MustCompile(`<[^>]*>`)
+var (
+	// ends are the tags that end a line, and tag is any tag.
+	ends = regexp.MustCompile(`(?i)<(br|/p|/div|/li|/h[1-6])\b[^>]*>`)
+	tag  = regexp.MustCompile(`<[^>]*>`)
+)
 
 // PlainText returns the words of a piece of HTML, a paragraph to a line.
 func PlainText(markup string) string {
 	var lines []string
-	for line := range strings.Lines(html.UnescapeString(tag.ReplaceAllString(markup, ""))) {
+	markup = tag.ReplaceAllString(ends.ReplaceAllString(markup, "\n"), "")
+	for line := range strings.Lines(html.UnescapeString(markup)) {
 		if words := strings.Join(strings.Fields(line), " "); words != "" {
 			lines = append(lines, words)
 		}

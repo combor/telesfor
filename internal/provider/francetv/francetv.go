@@ -1,7 +1,7 @@
 // Package francetv provides the live channels of France Télévisions, the
 // French public broadcaster: France 2, France 3, France 4, France 5 and
-// franceinfo. It uses the APIs behind france.tv and behind France
-// Télévisions' apps, none of which asks for an account.
+// franceinfo. It uses france.tv's guide and the APIs behind its player and
+// behind France Télévisions' apps, none of which asks for an account.
 package francetv
 
 import (
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -27,14 +28,14 @@ import (
 )
 
 const (
-	// guideURL is the guide that france.tv's own is made of, a day of a
-	// channel at a time: ?date=2026-10-07&channel=france-2. It has what a
-	// channel shows and when, but calls a programme by its episode alone,
-	// such as "Émission du mercredi 7 octobre 2026".
-	guideURL = "https://www.france.tv/api/epg/videos/"
+	// guideURL is france.tv's guide, a page for a day of every channel:
+	// ?date=2026-10-07. It has what a channel shows and when, but not what
+	// any of it is about.
+	guideURL = "https://www.france.tv/chaines/"
 
 	// appsURL is the API of France Télévisions' apps. It has the live video
-	// of every channel, and knows a programme by its name: see learn.
+	// of every channel, what an entry of the guide is about, and a programme
+	// with its poster: see detail and learn.
 	appsURL = "https://api-mobile.yatta.francetv.fr/generic"
 
 	// playerURL is where france.tv's player asks for a video.
@@ -44,7 +45,7 @@ const (
 	// first: the guide leaves out trailers, adverts and the like.
 	lull = 20 * time.Minute
 
-	// lookups is how many programmes are looked up at once.
+	// lookups is how many requests the apps' API is sent at once.
 	lookups = 6
 
 	// unlisted is what a placeholder says of itself.
@@ -81,7 +82,8 @@ type Provider struct {
 
 	rest time.Duration // see provider.Rest; tests are in more of a hurry
 
-	learning sync.Mutex // held while programmes are looked up: see learn
+	learning sync.Mutex        // held while the apps' API is asked about a guide: see detail and learn
+	about    map[number]string // what the entries of the last guide are about, by id: see detail
 
 	mu    sync.Mutex
 	live  map[string]string // the id of each channel's live video: see video
@@ -109,6 +111,7 @@ func New(proxy string) (*Provider, error) {
 		apps:   appsURL,
 		player: playerURL,
 		rest:   provider.Rest,
+		about:  map[number]string{},
 		live:   map[string]string{},
 		shows:  map[number]show{},
 		asked:  map[string]bool{},
@@ -141,19 +144,19 @@ func (n *number) UnmarshalJSON(b []byte) error {
 // entry is a programme as france.tv's guide lists it.
 type entry struct {
 	Content struct {
-		ID          number
-		Title       string    // of the episode, mostly: "S1 E3 - L'autre vie d'Elodie"
-		Description string    // of the episode as well
-		URL         string    // its page, if it has one: /france-2/telematin/8866926-emission-du-….html
-		Start       time.Time `json:"isoDate"`
-		Length      string    `json:"isoDuration"` // as in PT1H25M0S
-		Images      struct {
+		ID           number
+		Title        string    // of the episode, mostly: "S1 E3 - L'autre vie d'Elodie"
+		ProgramTitle string    // of its programme, for most episodes: "Télématin"
+		URL          string    // its page, if it has one: /france-2/telematin/8866926-emission-du-….html
+		Start        time.Time `json:"isoDate"`
+		Length       string    `json:"isoDuration"` // as in PT1H25M0S
+		Images       struct {
 			Base     struct{ X1, X2 string }
 			Expanded struct{ X1 string }
 		}
 	}
-	// What the page reports to France Télévisions' statistics, the one place
-	// where the guide tells a programme from its episodes.
+	// What the page reports to France Télévisions' statistics: the one place
+	// where a programme has an id.
 	Tracking struct {
 		Program   string // "telematin", or "le_fil_info|le_fil_info_matin"
 		ProgramID number `json:"program_id"`
@@ -191,21 +194,14 @@ type show struct {
 	poster string // an upright picture of it; optional
 }
 
-// Programmes fetches the guide of the channels, and the names of the
-// programmes in it that are not known yet.
+// Programmes fetches the guide of the channels, what its entries are about,
+// and the programmes in it that are not known yet.
 func (p *Provider) Programmes(ctx context.Context, channels []provider.Channel, from, to time.Time) ([]provider.Programme, error) {
-	listed := make([][]entry, len(channels))
-	failed := make([]error, len(channels))
-	var fetching sync.WaitGroup
-	for i, ch := range channels {
-		fetching.Go(func() { listed[i], failed[i] = p.listings(ctx, ch, from, to) })
+	listed, err := p.listings(ctx, channels, from, to)
+	if err != nil {
+		return nil, fmt.Errorf("francetv: fetching guide: %w", err)
 	}
-	fetching.Wait()
-	for _, err := range failed {
-		if err != nil {
-			return nil, fmt.Errorf("francetv: fetching guide: %w", err)
-		}
-	}
+	about := p.detail(ctx, channels, listed, from, to)
 	if err := p.learn(ctx, channels, listed); err != nil {
 		return nil, fmt.Errorf("francetv: fetching guide: %w", err)
 	}
@@ -215,7 +211,7 @@ func (p *Provider) Programmes(ctx context.Context, channels []provider.Channel, 
 	p.mu.Unlock()
 	var programmes []provider.Programme
 	for i, ch := range channels {
-		known := schedule(ch, listed[i], shows, from, to)
+		known := schedule(ch, listed[i], shows, about, from, to)
 		// As when france.tv lays its guide out anew. Placeholders alone would
 		// wipe what Plex has of the channel.
 		if len(known) == 0 {
@@ -226,27 +222,209 @@ func (p *Provider) Programmes(ctx context.Context, channels []provider.Channel, 
 	return programmes, nil
 }
 
-// listings returns what the guide has of a channel around from and to, in the
-// order it is shown.
-func (p *Provider) listings(ctx context.Context, ch provider.Channel, from, to time.Time) ([]entry, error) {
-	// The guide answers for a channel it does not know with France 2's.
-	if _, ok := find(ch.ID); !ok {
-		return nil, fmt.Errorf("no channel %q", ch.ID)
+// days are the days in Paris, an hour or two ahead of UTC, that from and to
+// span.
+func days(from, to time.Time) []string {
+	var days []string
+	last := to.UTC().Add(2 * time.Hour).Format(time.DateOnly)
+	for day := from.UTC().Add(time.Hour); day.Format(time.DateOnly) <= last; day = day.AddDate(0, 0, 1) {
+		days = append(days, day.Format(time.DateOnly))
 	}
-	// A day of the guide is a day in Paris, an hour or two ahead of UTC, and
-	// runs into the next morning: hence the day before as well.
-	first, last := from.UTC().Add(time.Hour).AddDate(0, 0, -1), to.UTC().Add(2*time.Hour)
-	var listed []entry
-	for day := first; day.Format(time.DateOnly) <= last.Format(time.DateOnly); day = day.AddDate(0, 0, 1) {
-		var entries []entry
-		query := url.Values{"date": {day.Format(time.DateOnly)}, "channel": {ch.ID}}
-		if err := p.ask(ctx, ch.Name+"'s guide", p.guide+"?"+query.Encode(), &entries); err != nil {
-			return nil, err
+	return days
+}
+
+// listings returns what the guide has of each of the channels around from and
+// to, in the order it is shown.
+func (p *Provider) listings(ctx context.Context, channels []provider.Channel, from, to time.Time) ([][]entry, error) {
+	// A day of the guide runs into the next morning: hence the day before as
+	// well.
+	dates := days(from.AddDate(0, 0, -1), to)
+	pages := make([][][]entry, len(dates))
+	failed := make([]error, len(dates))
+	var fetching sync.WaitGroup
+	for i, date := range dates {
+		fetching.Go(func() { pages[i], failed[i] = p.page(ctx, channels, date) })
+	}
+	fetching.Wait()
+
+	listed := make([][]entry, len(channels))
+	for i, page := range pages {
+		if failed[i] != nil {
+			return nil, failed[i]
 		}
-		listed = append(listed, entries...)
+		for c := range channels {
+			listed[c] = append(listed[c], page[c]...)
+		}
 	}
-	slices.SortStableFunc(listed, func(a, b entry) int { return a.Content.Start.Compare(b.Content.Start) })
+	for _, entries := range listed {
+		slices.SortStableFunc(entries, func(a, b entry) int { return a.Content.Start.Compare(b.Content.Start) })
+	}
 	return listed, nil
+}
+
+// page fetches a day of the guide, and returns what it lists of each of the
+// channels.
+//
+// The page is made by Next.js, which sends what it shows in pieces, as strings
+// for its scripts to put together: self.__next_f.push([1,"…"]). Put together
+// they hold a row of the guide for every channel, with its entries:
+// {"alignIndex":16,"channel":"france-2","items":[…]}.
+func (p *Provider) page(ctx context.Context, channels []provider.Channel, day string) ([][]entry, error) {
+	body, status, header, err := p.get(ctx, http.MethodGet, p.guide+"?"+url.Values{"date": {day}}.Encode())
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("reaching the guide: %w", err)
+	case status != http.StatusOK:
+		return nil, refusal("the guide", status, header)
+	}
+	var sent strings.Builder
+	for rest := string(body); ; {
+		_, after, found := strings.Cut(rest, "self.__next_f.push([1,")
+		if !found {
+			break
+		}
+		var piece string
+		pieces := json.NewDecoder(strings.NewReader(after))
+		if err := pieces.Decode(&piece); err != nil {
+			return nil, fmt.Errorf("reading the guide: %w", err)
+		}
+		sent.WriteString(piece)
+		rest = after[pieces.InputOffset():]
+	}
+
+	rows := make([][]entry, len(channels))
+	for i, ch := range channels {
+		_, row, found := strings.Cut(sent.String(), `"channel":`+strconv.Quote(ch.ID)+`,"items":`)
+		if !found {
+			continue
+		}
+		var items []json.RawMessage
+		if err := json.NewDecoder(strings.NewReader(row)).Decode(&items); err != nil {
+			return nil, fmt.Errorf("reading %s's guide: %w", ch.Name, err)
+		}
+		for _, item := range items {
+			// An entry that cannot be read is no reason to lose the rest.
+			var e entry
+			if json.Unmarshal(item, &e) == nil {
+				rows[i] = append(rows[i], e)
+			}
+		}
+	}
+	return rows, nil
+}
+
+// detail returns what the guide leaves out of its entries: what each is
+// about, by the entry's id. The apps' API tells that in two places, and
+// neither has it all. Its own guide of a channel's day has what is new, and
+// little of what is shown again; an entry asked for by its id is there, by
+// the look of it, once it has been shown. So detail reads the first, asks for
+// the entries between from and to that are still without, and remembers what
+// it is told for the guides to come.
+//
+// A guide does without what cannot be had: a failure is logged, and the next
+// guide asks again.
+func (p *Provider) detail(ctx context.Context, channels []provider.Channel, listed [][]entry, from, to time.Time) map[number]string {
+	// One guide at a time, as in learn.
+	p.learning.Lock()
+	defer p.learning.Unlock()
+
+	var (
+		asking  sync.WaitGroup
+		free    = make(chan struct{}, lookups)
+		mu      sync.Mutex
+		told    = maps.Clone(p.about) // what the guides before were told
+		failure error
+	)
+	request := func(fetch func() (map[number]string, error)) {
+		free <- struct{}{}
+		asking.Go(func() {
+			defer func() { <-free }()
+			mu.Lock()
+			failed := failure != nil
+			mu.Unlock()
+			if failed {
+				return // what refused one request refuses the rest
+			}
+			answer, err := fetch()
+			mu.Lock()
+			defer mu.Unlock()
+			maps.Copy(told, answer)
+			failure = cmp.Or(failure, err)
+		})
+	}
+
+	// A day of that guide starts at midnight.
+	for _, date := range days(from, to) {
+		for _, ch := range channels {
+			request(func() (map[number]string, error) { return p.broadcasts(ctx, ch, date) })
+		}
+	}
+	asking.Wait()
+
+	wanted := map[number]bool{}
+	for _, entries := range listed {
+		for _, e := range entries {
+			id := e.Content.ID
+			if id != "" && told[id] == "" && e.Content.Start.Before(to) && e.Content.Start.Add(e.length()).After(from) {
+				wanted[id] = true
+			}
+		}
+	}
+	for id := range wanted {
+		request(func() (map[number]string, error) {
+			text, err := p.episode(ctx, id)
+			return map[number]string{id: text}, err
+		})
+	}
+	asking.Wait()
+	if failure != nil && ctx.Err() == nil {
+		slog.Warn("francetv: the guide goes without what some of its programmes are about", "err", failure)
+	}
+
+	// What this guide lists is kept for the next, in a map of its own.
+	p.about = map[number]string{}
+	for _, entries := range listed {
+		for _, e := range entries {
+			if text := told[e.Content.ID]; text != "" {
+				p.about[e.Content.ID] = text
+			}
+		}
+	}
+	return p.about
+}
+
+// broadcasts asks the apps' API for its guide of a channel's day, and returns
+// what it says each entry is about, by the entry's id. It is no guide to go
+// by: its entries overlap, some of them are another channel's, and much of
+// what is shown again is not there. Should it not be there at all, the
+// entries are left to be asked for one by one.
+func (p *Provider) broadcasts(ctx context.Context, ch provider.Channel, day string) (map[number]string, error) {
+	var answer struct {
+		Items []struct {
+			ID          number
+			Description string
+		}
+	}
+	query := url.Values{"platform": {"apps"}, "date": {day}}
+	address := p.apps + "/taxonomy/" + url.PathEscape(ch.ID) + "/epg?" + query.Encode()
+	if _, err := p.seek(ctx, "what "+ch.Name+"'s programmes are about", address, &answer); err != nil {
+		return nil, err
+	}
+	about := map[number]string{}
+	for _, item := range answer.Items {
+		if text := provider.PlainText(item.Description); text != "" && item.ID != "" {
+			about[item.ID] = text
+		}
+	}
+	return about, nil
+}
+
+// episode asks the apps' API what the entry with an id is about. It has
+// nothing of some entries.
+func (p *Provider) episode(ctx context.Context, id number) (string, error) {
+	var answer struct{ Description string }
+	_, err := p.seek(ctx, "what an episode is about", p.apps+"/contents/"+url.PathEscape(string(id))+"?platform=apps", &answer)
+	return provider.PlainText(answer.Description), err
 }
 
 // learn looks up the programmes of the listings that are not known yet, a few
@@ -334,17 +512,8 @@ func (p *Provider) lookUp(ctx context.Context, path string) (id number, there sh
 			URLs map[string]string
 		}
 	}
-	body, status, header, err := p.get(ctx, http.MethodGet, p.apps+"/taxonomy/"+url.PathEscape(path)+"?platform=apps")
-	switch {
-	case err != nil:
-		return "", show{}, fmt.Errorf("looking a programme up: %w", err)
-	case status == http.StatusNotFound:
-		return "", show{}, nil
-	case status != http.StatusOK:
-		return "", show{}, refusal("the name of a programme", status, header)
-	}
-	if err := json.Unmarshal(body, &answer); err != nil {
-		return "", show{}, fmt.Errorf("looking a programme up: %w", err)
+	if _, err := p.seek(ctx, "the name of a programme", p.apps+"/taxonomy/"+url.PathEscape(path)+"?platform=apps", &answer); err != nil {
+		return "", show{}, err
 	}
 	there.name = strings.TrimSpace(answer.Label)
 	for _, image := range answer.Images {
@@ -362,7 +531,7 @@ func (p *Provider) lookUp(ctx context.Context, path string) (id number, there sh
 // in the schedule, and what comes between programmes is not listed. So a
 // programme ends where the next one starts, unless that is more than a lull
 // after its own end.
-func schedule(ch provider.Channel, listed []entry, shows map[number]show, from, to time.Time) []provider.Programme {
+func schedule(ch provider.Channel, listed []entry, shows map[number]show, about map[number]string, from, to time.Time) []provider.Programme {
 	var (
 		programmes []provider.Programme
 		last       number    // the entry before
@@ -379,7 +548,7 @@ func schedule(ch provider.Channel, listed []entry, shows map[number]show, from, 
 		}
 		last, end = e.Content.ID, start.Add(e.length())
 		programme := provider.Programme{ChannelID: ch.ID, Start: start, Stop: end}
-		programme.Title, programme.Description, programme.Image = describe(e, shows)
+		programme.Title, programme.Description, programme.Image = describe(e, shows, about[e.Content.ID])
 		programmes = append(programmes, programme)
 	}
 	return slices.DeleteFunc(programmes, func(programme provider.Programme) bool {
@@ -392,23 +561,23 @@ func schedule(ch provider.Channel, listed []entry, shows map[number]show, from, 
 // programme, with the episode's on the first line of the description, and
 // the programme's poster. An entry that is no episode of a programme, such as
 // a film, has its own name and picture.
-func describe(e entry, shows map[number]show) (title, description, image string) {
+func describe(e entry, shows map[number]show, about string) (title, description, image string) {
 	episode := strings.TrimSpace(e.Content.Title)
 	image = cmp.Or(e.Content.Images.Expanded.X1, e.Content.Images.Base.X2, e.Content.Images.Base.X1)
 	programme := shows[e.Tracking.ProgramID]
-	name := cmp.Or(programme.name, spelled(e.Tracking.Program))
+	name := cmp.Or(programme.name, strings.TrimSpace(e.Content.ProgramTitle), spelled(e.Tracking.Program))
 	if name == "" {
-		return episode, e.Content.Description, image
+		return episode, about, image
 	}
 	if strings.EqualFold(episode, name) {
 		episode = ""
 	}
-	return name, strings.TrimSpace(episode + "\n" + e.Content.Description), cmp.Or(programme.poster, image)
+	return name, strings.TrimSpace(episode + "\n" + about), cmp.Or(programme.poster, image)
 }
 
 // spelled makes a name of what the guide calls a programme for the
 // statistics, such as "dans_le_retro": the best there is for a programme that
-// the apps' API has at none of the paths asked.
+// the guide does not name and the apps' API has at none of the paths asked.
 func spelled(slug string) string {
 	slug, _, _ = strings.Cut(slug, "|")
 	words := strings.ReplaceAll(slug, "_", " ")
@@ -697,20 +866,31 @@ func refusal(what string, status int, header http.Header) error {
 	return fmt.Errorf("%s is unavailable: France Télévisions answers %d %s", what, status, http.StatusText(status))
 }
 
-// ask fetches an address of one of the APIs and decodes its JSON answer into
-// v.
-func (p *Provider) ask(ctx context.Context, what, address string, v any) error {
+// seek fetches an address of one of the APIs and decodes its JSON answer into
+// v, if there is something at the address.
+func (p *Provider) seek(ctx context.Context, what, address string, v any) (found bool, err error) {
 	body, status, header, err := p.get(ctx, http.MethodGet, address)
 	switch {
 	case err != nil:
-		return fmt.Errorf("reaching %s: %w", what, err)
+		return false, fmt.Errorf("reaching %s: %w", what, err)
+	case status == http.StatusNotFound:
+		return false, nil
 	case status != http.StatusOK:
-		return refusal(what, status, header)
+		return false, refusal(what, status, header)
 	}
 	if err := json.Unmarshal(body, v); err != nil {
-		return fmt.Errorf("reading %s: %w", what, err)
+		return false, fmt.Errorf("reading %s: %w", what, err)
 	}
-	return nil
+	return true, nil
+}
+
+// ask is seek for an address that is to have something.
+func (p *Provider) ask(ctx context.Context, what, address string, v any) error {
+	found, err := p.seek(ctx, what, address, v)
+	if err == nil && !found {
+		return refusal(what, http.StatusNotFound, nil)
+	}
+	return err
 }
 
 // get sends a request to France Télévisions and returns the answer with its
@@ -726,7 +906,7 @@ func (p *Provider) get(ctx context.Context, method, address string) (body []byte
 	}
 	defer resp.Body.Close()
 
-	// A playlist of four hours is the longest of them, at under a megabyte.
+	// A day of the guide is the longest of them, at over two megabytes.
 	body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, 0, nil, err

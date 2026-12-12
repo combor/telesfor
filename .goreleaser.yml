@@ -25,15 +25,23 @@ builds:
     goarch:
       - amd64
       - arm64
+      - arm
+    goarm:
+      - '7'
     ignore:
       - goos: windows
         goarch: arm64
+      # 32-bit ARM is built for Linux boards only.
+      - goos: freebsd
+        goarch: arm
+      - goos: windows
+        goarch: arm
 
 archives:
   - id: telesfor
     formats:
       - tar.gz
-    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}'
     format_overrides:
       - goos: windows
         formats:

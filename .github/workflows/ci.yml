@@ -81,7 +81,7 @@ jobs:
       - name: Build the packages
         uses: goreleaser/goreleaser-action@v7.3.0
         with:
-          version: &goreleaser-version v2.20.5
+          version: &goreleaser-version v2.20.6
           args: release --snapshot --clean --skip=nix
       # The service fetches its channels from TVP as it starts. The pass is
       # asserted: a leg whose name drifted from the Go test's distros table
@@ -145,7 +145,7 @@ jobs:
       # Fails when .github/workflows/actions.lock is out of sync with the
       # workflows, or a locked pin no longer verifies upstream. After adding
       # a workflow or changing a `uses:` line, rerun `gh actions-lock`.
-      - run: gh extension install github/gh-actions-lock --pin v0.4.1
+      - run: gh extension install github/gh-actions-lock --pin v0.5.1
       - run: gh actions-lock --verify
 
   zizmor:

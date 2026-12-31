@@ -38,7 +38,7 @@ jobs:
           mkdir -p _site/images
           cp docs/site/* _site/
           cp internal/web/static/icon.svg _site/images/
-      - uses: actions/upload-pages-artifact@v5.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: _site
       - id: deployment
